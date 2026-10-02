@@ -102,6 +102,13 @@ final class UsageModel {
         defaults.set(menuBarBucketIDs, forKey: "menuBarBucketIDs")
     }
 
+    /// Reorder the selected menu-bar buckets. Array order is the left-to-right
+    /// order shown in the menu bar. Matches SwiftUI's `onMove` semantics.
+    func moveMenuBarItems(from source: IndexSet, to destination: Int) {
+        menuBarBucketIDs.move(fromOffsets: source, toOffset: destination)
+        defaults.set(menuBarBucketIDs, forKey: "menuBarBucketIDs")
+    }
+
     /// The segments to render in the menu bar. Falls back to the weekly figure
     /// (even before the first live bucket) so the bar is never blank.
     var menuBarItems: [MenuBarItem] {
@@ -226,7 +233,8 @@ final class UsageModel {
         self.client = client
         self.notifier = notifier
         self.accountStore = accountStore
-        self.menuBarBucketIDs = defaults.stringArray(forKey: "menuBarBucketIDs") ?? ["weekly_all"]
+        self.menuBarBucketIDs = defaults.stringArray(forKey: "menuBarBucketIDs")
+            ?? ["session", "weekly_all", "weekly_scoped|Fable"]
         self.menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: "menuBarStyle") ?? "") ?? .icon
         self.histories[Account.primaryID] = history
         if let saved = defaults.dictionary(forKey: "billingAnchors") as? [String: Double] {

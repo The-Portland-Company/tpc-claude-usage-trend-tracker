@@ -71,24 +71,45 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Menu bar")
                 .font(.system(size: 15, weight: .semibold))
-            Text("Pick which percentages appear in the menu bar.")
+            Text("Pick which percentages appear in the menu bar, and drag to reorder them.")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             if model.buckets.isEmpty {
                 Text("Waiting for the first reading…")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             } else {
-                ForEach(model.buckets) { b in
-                    Toggle(isOn: Binding(
-                        get: { model.isInMenuBar(b.id) },
-                        set: { _ in model.toggleMenuBar(b.id) })) {
-                        HStack(spacing: 6) {
-                            Image(systemName: b.menuIcon).frame(width: 16)
-                            Text(b.title).font(.system(size: 12))
-                            Spacer()
-                            Text("\(Int(b.percent.rounded()))%")
-                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                // Selected buckets, in menu-bar order — drag the handle to reorder.
+                let selected = model.menuBarBucketIDs.compactMap { id in
+                    model.buckets.first(where: { $0.id == id })
+                }
+                if !selected.isEmpty {
+                    List {
+                        ForEach(selected) { b in
+                            HStack(spacing: 6) {
+                                Image(systemName: "line.3.horizontal")
+                                    .font(.system(size: 11)).foregroundStyle(.tertiary)
+                                Toggle(isOn: Binding(
+                                    get: { true },
+                                    set: { _ in model.toggleMenuBar(b.id) })) {
+                                    bucketRow(b)
+                                }
+                                .toggleStyle(.checkbox)
+                            }
+                            .listRowSeparator(.hidden)
                         }
+                        .onMove { model.moveMenuBarItems(from: $0, to: $1) }
+                    }
+                    .listStyle(.plain)
+                    .scrollDisabled(true)
+                    .frame(height: CGFloat(selected.count) * 28 + 8)
+                }
+
+                // Remaining buckets not yet shown in the menu bar.
+                ForEach(model.buckets.filter { !model.isInMenuBar($0.id) }) { b in
+                    Toggle(isOn: Binding(
+                        get: { false },
+                        set: { _ in model.toggleMenuBar(b.id) })) {
+                        bucketRow(b)
                     }
                     .toggleStyle(.checkbox)
                 }
@@ -109,6 +130,16 @@ struct SettingsView: View {
             Text("Icons shows a symbol per limit. Colored text drops the icons and tints the number by how close you are to the limit.")
                 .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func bucketRow(_ b: BucketView) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: b.menuIcon).frame(width: 16)
+            Text(b.title).font(.system(size: 12))
+            Spacer()
+            Text("\(Int(b.percent.rounded()))%")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
         }
     }
 
