@@ -246,7 +246,14 @@ struct PopoverView: View {
                     NSApp.activate(ignoringOtherApps: true)
                 }
                 Spacer()
-                iconButton("power", help: "Quit") { NSApplication.shared.terminate(nil) }
+                Button {
+                    NSApplication.shared.terminate(nil)
+                } label: {
+                    Label("Quit", systemImage: "power")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("Quit Claude Usage Trend Tracker")
             }
             HStack {
                 Link(destination: URL(string: "https://theportlandcompany.com/apps")!) {

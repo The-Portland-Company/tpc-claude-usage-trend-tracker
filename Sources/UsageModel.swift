@@ -233,8 +233,15 @@ final class UsageModel {
         self.client = client
         self.notifier = notifier
         self.accountStore = accountStore
-        self.menuBarBucketIDs = defaults.stringArray(forKey: "menuBarBucketIDs")
-            ?? ["session", "weekly_all", "weekly_scoped|Fable"]
+        let defaultOrder = ["session", "weekly_all", "weekly_scoped|Fable"]
+        self.menuBarBucketIDs = defaults.stringArray(forKey: "menuBarBucketIDs") ?? defaultOrder
+        // One-time migration: apply the session/weekly/Fable default order to
+        // existing installs that still carry the old single-item preference.
+        if !defaults.bool(forKey: "menuBarDefaultV2Applied") {
+            self.menuBarBucketIDs = defaultOrder
+            defaults.set(defaultOrder, forKey: "menuBarBucketIDs")
+            defaults.set(true, forKey: "menuBarDefaultV2Applied")
+        }
         self.menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: "menuBarStyle") ?? "") ?? .icon
         self.histories[Account.primaryID] = history
         if let saved = defaults.dictionary(forKey: "billingAnchors") as? [String: Double] {
