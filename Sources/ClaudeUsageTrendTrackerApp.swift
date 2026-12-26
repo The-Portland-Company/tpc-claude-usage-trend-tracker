@@ -9,6 +9,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Hosting unit tests: handing over to launchd would exit before they run,
+        // and would re-point the installed app's launch agent at this build.
+        if ResidentAgent.isTestHost { return }
         // Move an existing login-item registration onto the bundled launch agent,
         // which relaunches us if macOS kills the app mid-session. One-time, no-ops after.
         LaunchAtLogin.migrateFromLoginItem()
@@ -44,7 +47,7 @@ struct ClaudeUsageTrendTrackerApp: App {
     init() {
         // Must run before anything touches `URLSession.shared` — it snapshots
         // `URLCache.shared` on first use, and UsageModel builds a UsageClient off it.
-        ResidentAgent.exitIfAlreadyRunning()
+        if !ResidentAgent.isTestHost { ResidentAgent.exitIfAlreadyRunning() }
         ResidentAgent.disableURLCache()
         _model = State(initialValue: UsageModel())
     }

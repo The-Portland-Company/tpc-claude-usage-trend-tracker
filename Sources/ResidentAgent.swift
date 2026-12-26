@@ -17,6 +17,11 @@ import Foundation
 /// replace the shared cache with a zero-capacity one before anything can touch it.
 /// With nothing to purge, cache_delete walks straight past us.
 enum ResidentAgent {
+    /// True when XCTest launched this process to host the unit tests.
+    static var isTestHost: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
     /// Call before the first `URLSession.shared` use — `URLSession.shared` snapshots
     /// `URLCache.shared` when it is first created, so ordering matters.
     static func disableURLCache() {

@@ -21,6 +21,8 @@ struct AccountToken: Codable, Equatable {
     /// Absolute expiry. Optional: a token pasted from another machine may not
     /// carry one, in which case we treat it as non-expiring until the API 401s.
     var expiresAt: Date?
+
+    var isExpired: Bool { expiresAt.map { $0 <= Date() } ?? false }
 }
 
 /// Multi-account registry. Metadata (id/label/email) lives in UserDefaults;
@@ -31,19 +33,39 @@ final class AccountStore {
         case primaryUnavailable
         /// No token stored for this added account.
         case noToken
-        /// Added account token expired and could not be refreshed.
+        /// The Keychain would not say (locked, access denied). The sign-in may be fine.
+        case keychainUnreadable
+        /// The server rejected the refresh token, or there is none to use. Only
+        /// signing in again fixes this.
         case signInExpired
+        /// The server could not renew right now (rate limit, outage). The stored
+        /// sign-in is kept and tried again later.
+        case renewalUnavailable(status: Int)
+        /// The renewal request never got an answer.
+        case renewalOffline
     }
 
     private let defaults: UserDefaults
     private let session: URLSession
+    private let tokens: TokenStorage
+    private let gate = RenewalGate()
+    /// Guards `unsaved` and `signIns`, and keeps "is this still the stored token?" and the write
+    /// that depends on it together.
+    private let lock = NSLock()
+    /// Tokens the Keychain refused to take. Used instead of the stored ones, which
+    /// may already be spent, until a later write succeeds.
+    private var unsaved: [String: AccountToken] = [:]
+    /// Counts new sign-ins and removals per account, so work that began before one
+    /// can tell it is out of date.
+    private var signIns: [String: Int] = [:]
     /// The public OAuth client id Claude Code uses.
     static let oauthClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
     static let refreshEndpoint = URL(string: "https://console.anthropic.com/v1/oauth/token")!
 
-    init(defaults: UserDefaults = .standard, session: URLSession = .shared) {
+    init(defaults: UserDefaults = .standard, session: URLSession = .shared, tokens: TokenStorage = .keychain) {
         self.defaults = defaults
         self.session = session
+        self.tokens = tokens
     }
 
     /// The App Store / TestFlight build is sandboxed and cannot read Claude
@@ -119,7 +141,8 @@ final class AccountStore {
         var list = addedAccounts()
         list.append(account)
         saveAddedAccounts(list)
-        AccountKeychain.save(AccountToken(accessToken: accessToken, refreshToken: refreshToken, expiresAt: expiresAt), for: id)
+        let token = AccountToken(accessToken: accessToken, refreshToken: refreshToken, expiresAt: expiresAt)
+        lock.withLock { write(token, for: id) }
         if let email { setEmail(email, for: id) }
         return account
     }
@@ -129,26 +152,90 @@ final class AccountStore {
     func remove(id: String) {
         guard id != Account.primaryID else { return }
         saveAddedAccounts(addedAccounts().filter { $0.id != id })
-        AccountKeychain.delete(for: id)
+        lock.withLock {
+            signIns[id, default: 0] += 1
+            unsaved[id] = nil
+            tokens.delete(id)
+            gate.clear(id)
+        }
         setEmail(nil, for: id)
         if activeAccountID == id { activeAccountID = Account.primaryID }
     }
 
     // MARK: Token editing
 
-    func storedToken(for id: String) -> AccountToken? { AccountKeychain.load(for: id) }
+    /// Nil when there is none; throws when the Keychain can't be read.
+    func storedToken(for id: String) throws -> AccountToken? { try lock.withLock { try read(id) } }
 
     func replaceToken(for id: String, accessToken: String, refreshToken: String?, expiresAt: Date?) {
-        AccountKeychain.save(AccountToken(accessToken: accessToken, refreshToken: refreshToken, expiresAt: expiresAt), for: id)
+        let token = AccountToken(accessToken: accessToken, refreshToken: refreshToken, expiresAt: expiresAt)
+        lock.withLock { replace(token, for: id) }
     }
 
-    func restoreToken(_ token: AccountToken, for id: String) { AccountKeychain.save(token, for: id) }
+    /// Swaps only the access token. The refresh token stays as stored now, along
+    /// with any wait it is under.
+    func replaceAccessToken(for id: String, accessToken: String) throws {
+        try lock.withLock {
+            let refreshToken = try read(id)?.refreshToken
+            write(AccountToken(accessToken: accessToken, refreshToken: refreshToken, expiresAt: nil), for: id)
+        }
+    }
+
+    /// Exchanges a pasted refresh token and stores the result. The stored sign-in is
+    /// untouched until that succeeds, so a failure has nothing to undo, and a
+    /// removal or new sign-in in the meantime wins.
+    func exchangeRefreshToken(_ refreshToken: String, for id: String) async throws -> String {
+        let began = lock.withLock { signIns[id, default: 0] }
+        let renewed = try await refresh(refreshToken: refreshToken).mapError(\.error).get()
+        return try lock.withLock {
+            guard signIns[id, default: 0] == began else {
+                guard let newer = try read(id) else { throw TokenError.noToken }
+                return newer.accessToken
+            }
+            replace(AccountToken(accessToken: renewed.accessToken,
+                                 refreshToken: renewed.refreshToken ?? refreshToken,
+                                 expiresAt: renewed.expiresAt), for: id)
+            // The server just accepted it, even if it is the token that was waiting.
+            gate.clear(id)
+            return renewed.accessToken
+        }
+    }
+
+    /// Call with `lock` held. Retries a write that failed earlier.
+    private func read(_ id: String) throws -> AccountToken? {
+        guard let token = unsaved[id] else { return try tokens.load(id) }
+        write(token, for: id)
+        return token
+    }
+
+    /// Call with `lock` held. The same refresh token keeps its wait: storing it
+    /// again doesn't make a rejected one good.
+    private func replace(_ token: AccountToken, for id: String) {
+        if let refreshToken = token.refreshToken, (try? read(id))?.refreshToken == refreshToken {
+            write(token, for: id)
+            return
+        }
+        signIns[id, default: 0] += 1
+        write(token, for: id)
+        gate.clear(id)
+    }
+
+    /// Call with `lock` held.
+    private func write(_ token: AccountToken, for id: String) {
+        unsaved[id] = tokens.save(token, id) ? nil : token
+    }
+
+    /// Lets the next renewal go out immediately. Called when the user asks for a
+    /// retry; automatic polls stay behind the wait.
+    func allowImmediateRenewal(for id: String) { gate.clear(id) }
 
     // MARK: Token resolution
 
     /// The token to use for a given account. Primary reads Claude Code live;
     /// added accounts read the stored token and best-effort refresh it.
-    /// Refresh failures surface as `.signInExpired`, never a crash.
+    /// A rejected refresh token surfaces as `.signInExpired`; a temporary failure
+    /// surfaces as `.renewalUnavailable` / `.renewalOffline`. After either, further
+    /// automatic renewals wait, so polling can't keep a rate limit alive.
     /// `forceRefresh` renews even when the stored expiry hasn't passed, for a
     /// token the server has already rejected.
     func resolveToken(for id: String, forceRefresh: Bool = false) async throws -> String {
@@ -163,19 +250,42 @@ final class AccountStore {
             return creds.token
             #endif
         }
-        guard var token = AccountKeychain.load(for: id) else { throw TokenError.noToken }
-        let expired = token.expiresAt.map { $0 <= Date() } ?? false
-        if !expired && !forceRefresh { return token.accessToken }
+        guard var token = try storedToken(for: id) else { throw TokenError.noToken }
+        if !token.isExpired && !forceRefresh { return token.accessToken }
 
-        // Expired: best-effort refresh. Non-fatal.
-        guard let refreshToken = token.refreshToken,
-              let refreshed = await refresh(refreshToken: refreshToken) else {
-            throw TokenError.signInExpired
+        guard let refreshToken = token.refreshToken else { throw TokenError.signInExpired }
+        if let waiting = gate.blocked(id, now: Date()) { throw waiting }
+
+        let began = lock.withLock { signIns[id, default: 0] }
+        let result = await refresh(refreshToken: refreshToken)
+        // A sign-in or removal while the request was out makes its answer moot.
+        let isCurrent = lock.withLock {
+            guard signIns[id, default: 0] == began else { return false }
+            var unreadable = false
+            do {
+                guard try read(id)?.refreshToken == refreshToken else { return false }
+            } catch {
+                // Can't tell, so don't lose a rotated token over it.
+                unreadable = true
+            }
+            switch result {
+            case .success(let renewed):
+                gate.clear(id)
+                token.accessToken = renewed.accessToken
+                if let rt = renewed.refreshToken { token.refreshToken = rt }
+                token.expiresAt = renewed.expiresAt
+                write(token, for: id)
+                if unreadable { unsaved[id] = token }
+            case .failure(let failure):
+                gate.record(failure.error, retryAfter: failure.retryAfter, for: id, now: Date())
+            }
+            return true
         }
-        token.accessToken = refreshed.accessToken
-        if let rt = refreshed.refreshToken { token.refreshToken = rt }
-        token.expiresAt = refreshed.expiresAt
-        AccountKeychain.save(token, for: id)
+        guard isCurrent else {
+            guard let newer = try storedToken(for: id) else { throw TokenError.noToken }
+            return newer.accessToken
+        }
+        if case .failure(let failure) = result { throw failure.error }
         return token.accessToken
     }
 
@@ -193,7 +303,7 @@ final class AccountStore {
             return (full.token, full.refreshToken, full.expiresAt, full.scopes ?? Self.defaultScopes)
             #endif
         }
-        guard let token = AccountKeychain.load(for: id) else { throw TokenError.noToken }
+        guard let token = try storedToken(for: id) else { throw TokenError.noToken }
         return (token.accessToken, token.refreshToken, token.expiresAt, Self.defaultScopes)
     }
 
@@ -201,31 +311,128 @@ final class AccountStore {
     /// doesn't carry its own scope list.
     static let defaultScopes = ["user:profile", "user:inference"]
 
-    /// Best-effort OAuth refresh. Returns nil on any failure (network, wrong
-    /// endpoint/const, non-2xx, unparseable body) so the caller degrades to
-    /// "sign-in expired" rather than crashing.
-    private func refresh(refreshToken: String) async -> (accessToken: String, refreshToken: String?, expiresAt: Date?)? {
+    // MARK: Renewal
+
+    struct RenewedToken {
+        let accessToken: String
+        let refreshToken: String?
+        let expiresAt: Date?
+    }
+
+    struct RenewalFailure: Swift.Error {
+        let error: TokenError
+        /// Seconds the server asked us to wait, from `Retry-After`.
+        let retryAfter: TimeInterval?
+    }
+
+    private func refresh(refreshToken: String) async -> Result<RenewedToken, RenewalFailure> {
         var request = URLRequest(url: Self.refreshEndpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(UsageClient.userAgent, forHTTPHeaderField: "User-Agent")
         let body: [String: String] = [
             "grant_type": "refresh_token",
             "refresh_token": refreshToken,
             "client_id": Self.oauthClientID,
         ]
-        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
-        request.httpBody = payload
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (data, resp) = try? await session.data(for: request),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? -1) else { return nil }
+              let http = resp as? HTTPURLResponse else {
+            return .failure(RenewalFailure(error: .renewalOffline, retryAfter: nil))
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let wait = http.value(forHTTPHeaderField: "Retry-After").flatMap { Self.parseRetryAfter($0, now: Date()) }
+            return .failure(RenewalFailure(error: Self.classifyRenewal(status: http.statusCode, body: data),
+                                           retryAfter: wait))
+        }
         struct R: Decodable {
             let access_token: String
             let refresh_token: String?
             let expires_in: Double?
         }
-        guard let r = try? JSONDecoder().decode(R.self, from: data) else { return nil }
+        guard let r = try? JSONDecoder().decode(R.self, from: data) else {
+            return .failure(RenewalFailure(error: .renewalUnavailable(status: http.statusCode), retryAfter: nil))
+        }
         let expiresAt = r.expires_in.map { Date().addingTimeInterval($0) }
-        return (r.access_token, r.refresh_token, expiresAt)
+        return .success(RenewedToken(accessToken: r.access_token, refreshToken: r.refresh_token, expiresAt: expiresAt))
     }
+
+    /// `Retry-After` is either seconds or an HTTP date. Nil when it is neither, or
+    /// not a wait at all.
+    static func parseRetryAfter(_ value: String, now: Date) -> TimeInterval? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        guard let wait = TimeInterval(value) ?? formatter.date(from: value)?.timeIntervalSince(now),
+              wait.isFinite, wait >= 0 else { return nil }
+        return wait
+    }
+
+    /// Only a 401, or a 400 naming `invalid_grant`, means the refresh token itself
+    /// is dead. Everything else says nothing about the sign-in.
+    static func classifyRenewal(status: Int, body: Data) -> TokenError {
+        if status == 401 { return .signInExpired }
+        if status == 400, String(decoding: body, as: UTF8.self).contains("invalid_grant") { return .signInExpired }
+        return .renewalUnavailable(status: status)
+    }
+}
+
+/// Holds back automatic renewals after a failure. Waits double from 5 minutes to
+/// 1 hour (or longer if the server says so); a rejected refresh token is not sent
+/// again until the user retries or signs in. In memory only.
+final class RenewalGate {
+    private struct Entry {
+        let error: AccountStore.TokenError
+        let until: Date
+        let failures: Int
+    }
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    func blocked(_ id: String, now: Date) -> AccountStore.TokenError? {
+        lock.withLock {
+            guard let e = entries[id], now < e.until else { return nil }
+            return e.error
+        }
+    }
+
+    func record(_ error: AccountStore.TokenError, retryAfter: TimeInterval?, for id: String, now: Date) {
+        lock.withLock {
+            var failures = entries[id]?.failures ?? 0
+            let until: Date
+            switch error {
+            case .signInExpired:
+                failures += 1
+                until = .distantFuture
+            case .renewalOffline:
+                // Nothing reached the server; the next poll may try again, and it
+                // doesn't count toward the backoff.
+                until = now
+            default:
+                failures += 1
+                let backoff = min(300 * pow(2, Double(min(failures, 10) - 1)), 3600)
+                until = now.addingTimeInterval(max(backoff, min(retryAfter ?? 0, 24 * 3600)))
+            }
+            entries[id] = Entry(error: error, until: until, failures: failures)
+        }
+    }
+
+    func clear(_ id: String) { lock.withLock { entries[id] = nil } }
+}
+
+/// Where added-account tokens are kept. Tests substitute memory for the Keychain.
+struct TokenStorage {
+    /// Nil when there is no token; throws when that can't be determined.
+    var load: (String) throws -> AccountToken?
+    /// Returns whether the token was stored.
+    var save: (AccountToken, String) -> Bool
+    var delete: (String) -> Void
+
+    static let keychain = TokenStorage(
+        load: { try AccountKeychain.load(for: $0) },
+        save: { AccountKeychain.save($0, for: $1) },
+        delete: { AccountKeychain.delete(for: $0) })
 }
 
 /// Keychain storage for added-account tokens. Mirrors `CredentialStore`'s
@@ -234,20 +441,30 @@ final class AccountStore {
 enum AccountKeychain {
     static func service(for id: String) -> String { "ClaudeUsageTrendTracker.account.\(id)" }
 
-    static func save(_ token: AccountToken, for id: String) {
-        guard let data = try? JSONEncoder().encode(token) else { return }
+    /// Returns whether the token was stored.
+    @discardableResult
+    static func save(_ token: AccountToken, for id: String) -> Bool {
+        guard let data = try? JSONEncoder().encode(token) else { return false }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service(for: id),
         ]
-        SecItemDelete(query as CFDictionary)
+        // Update in place. Deleting first would lose the sign-in if the write
+        // that follows failed.
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return true }
+        // An item this build may not modify: replace it, or a rotated refresh token
+        // is lost and the stored one is already spent.
+        if status != errSecItemNotFound, SecItemDelete(query as CFDictionary) != errSecSuccess { return false }
         var add = query
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
-    static func load(for id: String) -> AccountToken? {
+    /// Nil when nothing is stored; throws `.keychainUnreadable` when the Keychain
+    /// won't answer.
+    static func load(for id: String) throws -> AccountToken? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service(for: id),
@@ -255,9 +472,14 @@ enum AccountKeychain {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return try? JSONDecoder().decode(AccountToken.self, from: data)
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return try decode(status: status, data: item as? Data)
+    }
+
+    static func decode(status: OSStatus, data: Data?) throws -> AccountToken? {
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw AccountStore.TokenError.keychainUnreadable }
+        return data.flatMap { try? JSONDecoder().decode(AccountToken.self, from: $0) }
     }
 
     static func delete(for id: String) {

@@ -54,6 +54,9 @@ final class UsageModel {
     private(set) var extraUsage: ExtraUsage?
     private(set) var lastGoodAt: Date?
     private(set) var lastError: String?
+    /// True when only signing in again will bring an added account back, so the
+    /// popover can offer that directly.
+    private(set) var needsSignIn = false
     private(set) var isRefreshing = false
     /// True when we could not fetch and are showing the last good snapshot.
     var isStale: Bool { lastError != nil && lastGoodAt != nil }
@@ -287,6 +290,7 @@ final class UsageModel {
         guard accounts.contains(where: { $0.id == id }) else {
             account = nil
             lastError = nil
+            needsSignIn = false
             lastGoodAt = nil
             lastWeeklyPercent = nil
             buckets = []
@@ -295,6 +299,7 @@ final class UsageModel {
         }
         account = accountStore.email(for: id)
         lastError = nil
+        needsSignIn = false
         if let snap = snapshots[id]
             ?? (defaults.data(forKey: cacheKey(id)).flatMap { try? JSONDecoder.usage.decode(UsageSnapshot.self, from: $0) }) {
             snapshots[id] = snap
@@ -387,15 +392,12 @@ final class UsageModel {
         let at = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let rt = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !at.isEmpty || !rt.isEmpty else { return "Paste an access token or a refresh token." }
-        let previous = accountStore.storedToken(for: id)
         let token: String
         if at.isEmpty {
-            accountStore.replaceToken(for: id, accessToken: "", refreshToken: rt, expiresAt: .distantPast)
             do {
-                token = try await accountStore.resolveToken(for: id, forceRefresh: true)
+                token = try await accountStore.exchangeRefreshToken(rt, for: id)
             } catch {
-                if let previous { accountStore.restoreToken(previous, for: id) }
-                return "That refresh token didn't work."
+                return Self.describePastedRenewal(error)
             }
         } else {
             do {
@@ -403,9 +405,15 @@ final class UsageModel {
             } catch {
                 return "That token didn't work: \(Self.describe(error, usesClaudeCode: false))"
             }
-            accountStore.replaceToken(for: id, accessToken: at,
-                                      refreshToken: rt.isEmpty ? previous?.refreshToken : rt,
-                                      expiresAt: nil)
+            if rt.isEmpty {
+                do {
+                    try accountStore.replaceAccessToken(for: id, accessToken: at)
+                } catch {
+                    return Self.describe(error, usesClaudeCode: false)
+                }
+            } else {
+                accountStore.replaceToken(for: id, accessToken: at, refreshToken: rt, expiresAt: nil)
+            }
             token = at
         }
         if let profile = await client.fetchProfile(token: token) {
@@ -445,12 +453,14 @@ final class UsageModel {
         }
     }
 
+    /// `userInitiated` skips the wait that follows a failed sign-in renewal.
     @MainActor
-    func refresh() async {
+    func refresh(userInitiated: Bool = false) async {
         if isRefreshing { return }
         isRefreshing = true
         defer { isRefreshing = false }
         let id = activeAccountID
+        if userInitiated { accountStore.allowImmediateRenewal(for: id) }
         if account == nil || billingAnchors[id] == nil {
             if let token = try? await accountStore.resolveToken(for: id),
                let profile = await client.fetchProfile(token: token) {
@@ -479,6 +489,7 @@ final class UsageModel {
                                      extraUsage: snap.extraUsage)
             }
             lastError = nil
+            needsSignIn = false
             staleNotified = false
             lastGoodAt = now
             if let data = try? JSONEncoder.usage.encode(snap) { defaults.set(data, forKey: cacheKey(id)) }
@@ -490,12 +501,15 @@ final class UsageModel {
             guard id == activeAccountID else { return }
             let usesClaudeCode = id == Account.primaryID
             lastError = Self.describe(error, usesClaudeCode: usesClaudeCode)
+            needsSignIn = !usesClaudeCode && Self.requiresSignIn(error)
             if let good = lastGoodAt, now.timeIntervalSince(good) > 2 * 3600, !staleNotified {
                 staleNotified = true
                 notifier.post(id: "stale", title: "Claude Usage Trend Tracker data is stale",
                               body: usesClaudeCode
                                 ? "Open Claude Code once so it refreshes your sign-in, then Claude Usage Trend Tracker will catch up."
-                                : "Your Claude sign-in stopped working. Open Claude Usage Trend Tracker and sign in again to resume updates.")
+                                : needsSignIn
+                                ? "Your Claude sign-in stopped working. Open Claude Usage Trend Tracker and sign in again to resume updates."
+                                : "\(lastError ?? "Usage could not be read.") Claude Usage Trend Tracker will keep trying.")
             }
             if let snap = snapshots[id] { rebuild(from: snap, now: now) }
         }
@@ -542,6 +556,30 @@ final class UsageModel {
         }
     }
 
+    /// Whether an added account's failure can only be fixed by signing in again.
+    static func requiresSignIn(_ error: Error) -> Bool {
+        switch error {
+        case AccountStore.TokenError.noToken, AccountStore.TokenError.signInExpired,
+             UsageClient.Error.unauthorized: return true
+        default: return false
+        }
+    }
+
+    /// Why a pasted refresh token wasn't accepted. It isn't kept, so unlike
+    /// `describe` this never promises an automatic retry.
+    static func describePastedRenewal(_ error: Error) -> String {
+        switch error {
+        case AccountStore.TokenError.signInExpired: return "That refresh token didn't work."
+        case AccountStore.TokenError.renewalUnavailable(429):
+            return "Anthropic is rate limiting sign-in renewal. Your token wasn't saved. Try again in a few minutes."
+        case AccountStore.TokenError.renewalUnavailable(let code):
+            return "Sign-in renewal failed (HTTP \(code)). Your token wasn't saved. Try again in a few minutes."
+        case AccountStore.TokenError.renewalOffline:
+            return "No network. Your token wasn't saved. Try again when you're back online."
+        default: return describe(error, usesClaudeCode: false)
+        }
+    }
+
     /// `usesClaudeCode` is true for the primary account, whose token comes from
     /// Claude Code's Keychain item; added accounts hold their own sign-in, so
     /// "open Claude Code" would not fix them.
@@ -549,7 +587,11 @@ final class UsageModel {
         if let e = error as? AccountStore.TokenError {
             switch e {
             case .primaryUnavailable: return "Claude Code sign-in not found in Keychain."
-            case .noToken, .signInExpired: return "Sign-in expired — update token in Settings."
+            case .noToken, .signInExpired: return "Sign-in expired. Sign in again to resume updates."
+            case .keychainUnreadable: return "Keychain could not be read. Unlock it or allow access, then click Retry."
+            case .renewalUnavailable(429): return "Anthropic is rate limiting sign-in renewal. Retrying automatically."
+            case .renewalUnavailable(let code): return "Sign-in renewal failed (HTTP \(code)). Retrying automatically."
+            case .renewalOffline: return "No network."
             }
         }
         if let e = error as? CredentialStore.Error {
@@ -563,7 +605,7 @@ final class UsageModel {
             switch e {
             case .unauthorized:
                 return usesClaudeCode ? "Sign-in expired. Open Claude Code to refresh it."
-                                      : "Sign-in expired — sign in again in Settings."
+                                      : "Sign-in expired — sign in again to resume updates."
             case .http(let code): return "Anthropic returned HTTP \(code)."
             case .transport: return "No network."
             }

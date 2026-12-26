@@ -8,6 +8,7 @@ struct ClaudeSignInView: View {
     let model: UsageModel
     /// Compact styling for the menu-bar popover; roomier in Settings.
     var compact: Bool = false
+    var title = "Sign in with Claude"
 
     @StateObject private var oauth = OAuthController()
     @State private var code = ""
@@ -21,7 +22,7 @@ struct ClaudeSignInView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "person.crop.circle.badge.plus")
-                        Text("Sign in with Claude")
+                        Text(title)
                     }
                     .font(.system(size: compact ? 12 : 13))
                 }

@@ -22,6 +22,7 @@ struct PopoverView: View {
             } else {
                 verdictLine
                 if let error = model.lastError { banner(error) }
+                if model.needsSignIn { ClaudeSignInView(model: model, compact: true, title: "Sign in again") }
                 rows
             }
             Divider()
@@ -140,7 +141,7 @@ struct PopoverView: View {
 
     private var refreshButton: some View {
         Button {
-            Task { await model.refresh() }
+            Task { await model.refresh(userInitiated: true) }
         } label: {
             if model.isRefreshing {
                 if reduceMotion {
@@ -176,7 +177,7 @@ struct PopoverView: View {
                 .font(.system(size: 11))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            Button("Retry") { Task { await model.refresh() } }
+            Button("Retry") { Task { await model.refresh(userInitiated: true) } }
                 .buttonStyle(.borderless)
                 .font(.system(size: 11))
         }
