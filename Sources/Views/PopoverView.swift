@@ -35,9 +35,13 @@ struct PopoverView: View {
             notifyWeekly = model.notifyWeeklyReset
             notifySession = model.notifySessionReset
             launchAtLogin = LaunchAtLogin.isEnabled
+            launchError = nil   // about an earlier click; the toggle now shows the real state
             Task { await model.refresh() }
         }
         .onReceive(tick) { now = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: LaunchdHandover.didEnd)) { _ in
+            launchAtLogin = LaunchAtLogin.isEnabled
+        }
     }
 
     // MARK: Header
@@ -232,11 +236,14 @@ struct PopoverView: View {
                 .onChange(of: notifyWeekly) { _, v in model.notifyWeeklyReset = v }
             Toggle("Notify on 5-hour reset", isOn: $notifySession)
                 .onChange(of: notifySession) { _, v in model.notifySessionReset = v }
-            Toggle("Launch at login", isOn: $launchAtLogin)
-                .onChange(of: launchAtLogin) { _, v in
+            // Not `onChange`: that also fires when `onAppear` loads the current state, which
+            // would record a failed registration as the user turning this off.
+            Toggle("Launch at login", isOn: Binding(
+                get: { launchAtLogin },
+                set: { v in
                     launchError = LaunchAtLogin.set(v)
-                    if launchError != nil { launchAtLogin = LaunchAtLogin.isEnabled }
-                }
+                    launchAtLogin = launchError == nil ? v : LaunchAtLogin.isEnabled
+                }))
             if let launchError {
                 Text(launchError).font(.system(size: 10)).foregroundStyle(.red)
             }

@@ -459,6 +459,7 @@ final class UsageModel {
         if isRefreshing { return }
         isRefreshing = true
         defer { isRefreshing = false }
+        await LaunchdHandover.waitUntilSettled()
         let id = activeAccountID
         if userInitiated { accountStore.allowImmediateRenewal(for: id) }
         if account == nil || billingAnchors[id] == nil {

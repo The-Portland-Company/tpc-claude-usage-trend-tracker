@@ -59,11 +59,44 @@ enum ResidentAgent {
             exit(0)
         }
         instanceLock = fd
+        if LaunchAtLogin.isLaunchdCopy { launchdMarker = holdLaunchdMarker(at: launchdMarkerURL) }
+    }
+
+    /// Held by launchd's copy for its whole life, so a copy handing over to it can tell
+    /// it is really running. A second file, because probing the single-instance lock
+    /// itself could make launchd's copy find it held and exit.
+    nonisolated(unsafe) private static var launchdMarker: Int32 = -1
+
+    private static var launchdMarkerURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(".launchd-copy.lock")
+    }
+
+    /// Returns the descriptor that keeps the marker held, or -1. Waits rather than
+    /// failing if a probe has the file for an instant.
+    static func holdLaunchdMarker(at url: URL?) -> Int32 {
+        guard let url else { return -1 }
+        let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { return -1 }
+        guard flock(fd, LOCK_EX) == 0 else { close(fd); return -1 }
+        return fd
+    }
+
+    /// Whether launchd's copy of the app is running right now. The kernel drops the
+    /// marker when that process dies, so a stale file never counts.
+    static func isLaunchdCopyRunning() -> Bool { isLaunchdMarkerHeld(at: launchdMarkerURL) }
+
+    static func isLaunchdMarkerHeld(at url: URL?) -> Bool {
+        guard let url else { return false }
+        let fd = open(url.path, O_RDWR | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        return flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK
     }
 
     /// Drops the single-instance lock so launchd's copy can take it.
     ///
-    /// Only used on the launch that first registers the relaunch agent. Without this
+    /// Only used on a launch that hands over to launchd. Without this
     /// the copy the user just opened keeps the lock, launchd's `RunAtLoad` copy finds
     /// it held and exits 0, and — because `KeepAlive` is scoped to abnormal exits —
     /// the job then sits idle. The app stays unprotected until the next login, which
@@ -78,19 +111,20 @@ enum ResidentAgent {
     }
 
     /// Takes the lock back when a handover did not happen after all, so a failed
-    /// registration leaves the app resident rather than running unguarded.
-    /// Returns false if another process has since taken it.
-    @discardableResult
+    /// handover leaves the app resident rather than running unguarded.
+    /// Returns false only if another process has since taken it; if the lock cannot be
+    /// opened at all, the app keeps running, as at launch.
     static func reacquireInstanceLock() -> Bool {
         guard instanceLock < 0 else { return true }
         guard let support = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask).first else { return false }
+            for: .applicationSupportDirectory, in: .userDomainMask).first else { return true }
         let lock = support.appendingPathComponent(".single-instance.lock")
         let fd = open(lock.path, O_CREAT | O_RDWR, 0o644)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return true }
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let heldElsewhere = errno == EWOULDBLOCK
             close(fd)
-            return false
+            return !heldElsewhere
         }
         instanceLock = fd
         return true
