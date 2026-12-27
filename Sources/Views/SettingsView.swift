@@ -4,6 +4,7 @@ import SwiftUI
 /// and add a new account by pasting an access token from another machine.
 struct SettingsView: View {
     let model: UsageModel
+    let oauth: OAuthController
 
     @State private var label = ""
     @State private var accessToken = ""
@@ -19,6 +20,8 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if model.isDemo { DemoNotice(model: model) }
+
             menuBarSection
 
             Divider()
@@ -26,11 +29,12 @@ struct SettingsView: View {
             Text("Accounts")
                 .font(.system(size: 15, weight: .semibold))
 
-            accountList
+            // The demo has no account to edit, remove or pair.
+            if !model.isDemo { accountList }
 
             signInSection
 
-            pairingSection
+            if !model.isDemo { pairingSection }
 
             Divider()
 
@@ -46,8 +50,11 @@ struct SettingsView: View {
     // MARK: Sign in with Claude (OAuth)
 
     private var signInSection: some View {
-        ClaudeSignInView(model: model)
-            .padding(.top, 2)
+        VStack(alignment: .leading, spacing: 8) {
+            ClaudeSignInView(model: model, oauth: oauth)
+            if model.isSignedOut { DemoButton(model: model) }
+        }
+        .padding(.top, 2)
     }
 
     // MARK: Pairing
@@ -264,10 +271,12 @@ struct SettingsView: View {
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11).monospaced())
 
+            #if !APPSTORE
             Text("Get the access token from the other machine's Claude Code Keychain item “Claude Code-credentials” (field claudeAiOauth.accessToken).")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            #endif
 
             if let errorText {
                 Text(errorText).font(.system(size: 11)).foregroundStyle(.red)

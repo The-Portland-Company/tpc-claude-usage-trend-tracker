@@ -3,6 +3,7 @@ import AppKit
 
 struct PopoverView: View {
     let model: UsageModel
+    let oauth: OAuthController
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openWindow) private var openWindow
@@ -17,13 +18,15 @@ struct PopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            if model.hasNoAccounts {
+            if model.isDemo { DemoNotice(model: model) }
+            if model.hasNoAccounts && !model.isDemo {
                 signInPrompt
             } else {
                 verdictLine
                 if let error = model.lastError { banner(error) }
-                if model.needsSignIn { ClaudeSignInView(model: model, compact: true, title: "Sign in again") }
+                if model.needsSignIn { ClaudeSignInView(model: model, oauth: oauth, compact: true, title: "Sign in again") }
                 rows
+                if model.isSignedOut { DemoButton(model: model) }
             }
             Divider()
             footer
@@ -57,8 +60,8 @@ struct PopoverView: View {
                 refreshButton
             }
             HStack(spacing: 6) {
-                accountSwitcher
-                if !model.hasNoAccounts, let billing = nextBillingText {
+                if !model.isDemo { accountSwitcher }
+                if model.isDemo || !model.hasNoAccounts, let billing = nextBillingText {
                     Spacer(minLength: 6)
                     HStack(spacing: 3) {
                         Image(systemName: "creditcard").font(.system(size: 10))
@@ -121,10 +124,11 @@ struct PopoverView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            ClaudeSignInView(model: model, compact: true)
+            ClaudeSignInView(model: model, oauth: oauth, compact: true)
             Text("Or open Settings to pair with your Mac or paste a token.")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+            DemoButton(model: model)
         }
         .padding(.vertical, 4)
     }
@@ -248,7 +252,9 @@ struct PopoverView: View {
                 Text(launchError).font(.system(size: 10)).foregroundStyle(.red)
             }
             HStack(spacing: 16) {
+                #if !APPSTORE
                 iconButton("terminal", help: "Open Claude Code") { openTerminalApp() }
+                #endif
                 iconButton("gearshape", help: "Settings") {
                     openWindow(id: "settings")
                     NSApp.activate(ignoringOtherApps: true)
@@ -292,6 +298,7 @@ struct PopoverView: View {
         .accessibilityLabel(help)
     }
 
+    #if !APPSTORE
     private func openTerminalApp() {
         let iTerm = URL(fileURLWithPath: "/Applications/iTerm.app")
         if FileManager.default.fileExists(atPath: iTerm.path) {
@@ -300,4 +307,5 @@ struct PopoverView: View {
             _ = NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
         }
     }
+    #endif
 }

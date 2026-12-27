@@ -58,6 +58,10 @@ final class UsageModel {
     /// popover can offer that directly.
     private(set) var needsSignIn = false
     private(set) var isRefreshing = false
+    /// True while the popover shows `DemoData` instead of a real account. Never saved.
+    private(set) var isDemo = false
+    /// True when the last refresh found no Claude Code sign-in for the primary account.
+    private var primaryIsMissing = false
     /// True when we could not fetch and are showing the last good snapshot.
     var isStale: Bool { lastError != nil && lastGoodAt != nil }
     /// True when the numbers on screen are old enough that they may no longer
@@ -102,14 +106,19 @@ final class UsageModel {
         } else {
             menuBarBucketIDs.append(id)
         }
-        defaults.set(menuBarBucketIDs, forKey: "menuBarBucketIDs")
+        saveMenuBarSelection()
+    }
+
+    /// The demo's selection is its own and is dropped on the way out.
+    private func saveMenuBarSelection() {
+        if !isDemo { defaults.set(menuBarBucketIDs, forKey: "menuBarBucketIDs") }
     }
 
     /// Reorder the selected menu-bar buckets. Array order is the left-to-right
     /// order shown in the menu bar. Matches SwiftUI's `onMove` semantics.
     func moveMenuBarItems(from source: IndexSet, to destination: Int) {
         menuBarBucketIDs.move(fromOffsets: source, toOffset: destination)
-        defaults.set(menuBarBucketIDs, forKey: "menuBarBucketIDs")
+        saveMenuBarSelection()
     }
 
     /// The segments to render in the menu bar. Falls back to the weekly figure
@@ -143,7 +152,9 @@ final class UsageModel {
     /// the subscription's day-of-month, today included). Nil until the profile
     /// with a subscription anchor has been fetched.
     var nextBillingDate: Date? {
-        billingAnchors[activeAccountID].flatMap { Self.nextMonthlyBilling(anchor: $0, from: Date()) }
+        let now = Date()
+        let anchor = isDemo ? DemoData.billingAnchor(now: now) : billingAnchors[activeAccountID]
+        return anchor.flatMap { Self.nextMonthlyBilling(anchor: $0, from: now) }
     }
 
     static let billingTimeZone = TimeZone(identifier: "UTC")!
@@ -179,6 +190,12 @@ final class UsageModel {
     /// True when there is no account to read usage for — the sandboxed build
     /// before the user signs in. Drives the popover's sign-in empty state.
     var hasNoAccounts: Bool { accounts.isEmpty }
+    /// True when there is nothing real to show: no account, or only a primary account
+    /// whose Claude Code sign-in was never found. This is when the demo is offered.
+    var isSignedOut: Bool {
+        guard !isDemo else { return false }
+        return hasNoAccounts || (accounts == [.primary] && primaryIsMissing && lastGoodAt == nil)
+    }
 
     /// The prominent top-of-popover verdict. Computed from the active account's
     /// weekly_all bucket.
@@ -216,7 +233,8 @@ final class UsageModel {
     private let accountStore: AccountStore
     private var histories: [String: HistoryStore] = [:]
     private var snapshots: [String: UsageSnapshot] = [:]
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private static let defaultMenuBarOrder = ["session", "weekly_all", "weekly_scoped|Fable"]
     private var timer: Timer?
     private var staleNotified = false
     private let pollInterval: TimeInterval = 5 * 60
@@ -232,17 +250,18 @@ final class UsageModel {
     }
 
     init(client: UsageClient = UsageClient(), notifier: Notifying = Notifier(),
-         history: HistoryStore = HistoryStore(), accountStore: AccountStore = AccountStore()) {
+         history: HistoryStore = HistoryStore(), accountStore: AccountStore = AccountStore(),
+         defaults: UserDefaults = .standard) {
         self.client = client
         self.notifier = notifier
         self.accountStore = accountStore
-        let defaultOrder = ["session", "weekly_all", "weekly_scoped|Fable"]
-        self.menuBarBucketIDs = defaults.stringArray(forKey: "menuBarBucketIDs") ?? defaultOrder
+        self.defaults = defaults
+        self.menuBarBucketIDs = defaults.stringArray(forKey: "menuBarBucketIDs") ?? Self.defaultMenuBarOrder
         // One-time migration: apply the session/weekly/Fable default order to
         // existing installs that still carry the old single-item preference.
         if !defaults.bool(forKey: "menuBarDefaultV2Applied") {
-            self.menuBarBucketIDs = defaultOrder
-            defaults.set(defaultOrder, forKey: "menuBarBucketIDs")
+            self.menuBarBucketIDs = Self.defaultMenuBarOrder
+            defaults.set(Self.defaultMenuBarOrder, forKey: "menuBarBucketIDs")
             defaults.set(true, forKey: "menuBarDefaultV2Applied")
         }
         self.menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: "menuBarStyle") ?? "") ?? .icon
@@ -280,8 +299,15 @@ final class UsageModel {
         }
     }
 
-    /// Rebuild the visible state from the active account's cached snapshot.
+    /// Rebuild the visible state from the active account's cached snapshot. This is
+    /// always real state, so it also ends the demo.
     private func loadActiveFromCache(now: Date) {
+        if isDemo {
+            isDemo = false
+            lastWeeklyPercent = nil
+            menuBarBucketIDs = defaults.stringArray(forKey: "menuBarBucketIDs") ?? Self.defaultMenuBarOrder
+        }
+        primaryIsMissing = false
         let id = activeAccountID
         // Never show a cached reading that isn't tied to a real account in THIS
         // build. The sandboxed build has no primary account, but a snapshot
@@ -313,6 +339,32 @@ final class UsageModel {
         }
     }
 
+    // MARK: Demo
+
+    /// Shows sample data in place of an account. Nothing it does is saved or sent.
+    @MainActor
+    func enterDemo() {
+        isDemo = true
+        menuBarBucketIDs = Self.defaultMenuBarOrder
+        showDemoData(now: Date())
+    }
+
+    @MainActor
+    func exitDemo() {
+        guard isDemo else { return }
+        loadActiveFromCache(now: Date())
+        Task { await refresh() }
+    }
+
+    /// Rebuilt on every refresh, so reset times stay relative to now.
+    private func showDemoData(now: Date) {
+        account = nil
+        lastError = nil
+        needsSignIn = false
+        lastGoodAt = now.addingTimeInterval(-60)   // reads "1 min. ago", as between real polls
+        rebuild(from: DemoData.snapshot(now: now), store: DemoData.history(now: now), now: now)
+    }
+
     // MARK: Account actions
 
     func setActiveAccount(_ id: String) {
@@ -328,10 +380,11 @@ final class UsageModel {
 
     /// Stores a token obtained via "Sign in with Claude" (OAuth manual flow) as
     /// a new account in the app's own Keychain, makes it active, and refreshes.
-    /// The browser + code-paste steps live in `OAuthController`, owned by the
-    /// view; this just persists the result.
+    /// The sign-in window + code-paste steps live in `OAuthController`, owned by the
+    /// app; this just persists the result.
     @MainActor
     func finishOAuthSignIn(_ result: OAuthController.TokenResult) async {
+        if isDemo { loadActiveFromCache(now: Date()) }
         let email = await client.fetchAccount(token: result.accessToken)
         // Signing in again as an existing account renews its sign-in rather
         // than adding a duplicate.
@@ -364,6 +417,7 @@ final class UsageModel {
 
     /// Validate a pasted token against the usage API and, if it works, store it
     /// as a new account. Returns nil on success or a human error string.
+    @MainActor
     func validateAndAdd(label: String, accessToken: String, refreshToken: String?) async -> String? {
         let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return "Paste an access token first." }
@@ -380,6 +434,7 @@ final class UsageModel {
                          refreshToken: (rt?.isEmpty ?? true) ? nil : rt,
                          expiresAt: nil, email: email)
         reloadAccounts()
+        exitDemo()
         return nil
     }
 
@@ -430,6 +485,7 @@ final class UsageModel {
     /// Builds a fresh QR pairing payload + backup code for the active
     /// account. Never cached — call again each time the sheet is shown.
     func buildPairing() -> (payload: PairingPayload?, backupCode: String?, errorText: String?) {
+        guard !isDemo else { return (nil, nil, "Not available in the demo.") }
         do {
             let result = try PairingQR.build(accountStore: accountStore, account: activeAccount)
             return (result.payload, result.backupCode, nil)
@@ -456,33 +512,42 @@ final class UsageModel {
     /// `userInitiated` skips the wait that follows a failed sign-in renewal.
     @MainActor
     func refresh(userInitiated: Bool = false) async {
-        if isRefreshing { return }
+        if isDemo { return showDemoData(now: Date()) }
+        if isRefreshing || hasNoAccounts { return }
         isRefreshing = true
         defer { isRefreshing = false }
         await LaunchdHandover.waitUntilSettled()
+        // The demo can start at any await below; from then on nothing more is sent or saved.
+        guard !isDemo else { return }
         let id = activeAccountID
         if userInitiated { accountStore.allowImmediateRenewal(for: id) }
         if account == nil || billingAnchors[id] == nil {
-            if let token = try? await accountStore.resolveToken(for: id),
-               let profile = await client.fetchProfile(token: token) {
+            if let token = try? await accountStore.resolveToken(for: id), !isDemo,
+               let profile = await client.fetchProfile(token: token), !isDemo {
                 if let a = profile.email {
                     account = a; accountStore.setEmail(a, for: id)
                 }
                 if let anchor = profile.subscriptionCreatedAt { billingAnchors[id] = anchor }
             }
         }
+        guard !isDemo else { return }
         let now = Date()
         do {
             var snap: UsageSnapshot
             do {
-                snap = try await client.fetch(token: accountStore.resolveToken(for: id))
+                let token = try await accountStore.resolveToken(for: id)
+                guard !isDemo else { return }
+                snap = try await client.fetch(token: token)
             } catch UsageClient.Error.unauthorized where id != Account.primaryID {
                 // The token was rejected before its stored expiry (revoked, or
                 // rotated by another client). Renew once before giving up.
-                snap = try await client.fetch(token: accountStore.resolveToken(for: id, forceRefresh: true))
+                guard !isDemo else { return }
+                let token = try await accountStore.resolveToken(for: id, forceRefresh: true)
+                guard !isDemo else { return }
+                snap = try await client.fetch(token: token)
             }
             // Guard against a stale switch: only apply if still the active account.
-            guard id == activeAccountID else { return }
+            guard id == activeAccountID, !isDemo else { return }
             if paceScale != 1 {
                 snap = UsageSnapshot(fetchedAt: snap.fetchedAt,
                                      limits: snap.limits.map { l in
@@ -491,6 +556,7 @@ final class UsageModel {
             }
             lastError = nil
             needsSignIn = false
+            primaryIsMissing = false
             staleNotified = false
             lastGoodAt = now
             if let data = try? JSONEncoder.usage.encode(snap) { defaults.set(data, forKey: cacheKey(id)) }
@@ -499,25 +565,33 @@ final class UsageModel {
             snapshots[id] = snap
             rebuild(from: snap, now: now)
         } catch {
-            guard id == activeAccountID else { return }
+            guard id == activeAccountID, !isDemo else { return }
             let usesClaudeCode = id == Account.primaryID
+            primaryIsMissing = error as? AccountStore.TokenError == .primaryUnavailable
             lastError = Self.describe(error, usesClaudeCode: usesClaudeCode)
             needsSignIn = !usesClaudeCode && Self.requiresSignIn(error)
             if let good = lastGoodAt, now.timeIntervalSince(good) > 2 * 3600, !staleNotified {
                 staleNotified = true
                 notifier.post(id: "stale", title: "Claude Usage Trend Tracker data is stale",
-                              body: usesClaudeCode
-                                ? "Open Claude Code once so it refreshes your sign-in, then Claude Usage Trend Tracker will catch up."
-                                : needsSignIn
-                                ? "Your Claude sign-in stopped working. Open Claude Usage Trend Tracker and sign in again to resume updates."
-                                : "\(lastError ?? "Usage could not be read.") Claude Usage Trend Tracker will keep trying.")
+                              body: staleBody(usesClaudeCode: usesClaudeCode))
             }
             if let snap = snapshots[id] { rebuild(from: snap, now: now) }
         }
     }
 
-    private func rebuild(from snap: UsageSnapshot, now: Date) {
-        let store = history(for: activeAccountID)
+    private func staleBody(usesClaudeCode: Bool) -> String {
+        #if !APPSTORE
+        if usesClaudeCode {
+            return "Open Claude Code once so it refreshes your sign-in, then Claude Usage Trend Tracker will catch up."
+        }
+        #endif
+        return needsSignIn
+            ? "Your Claude sign-in stopped working. Open Claude Usage Trend Tracker and sign in again to resume updates."
+            : "\(lastError ?? "Usage could not be read.") Claude Usage Trend Tracker will keep trying."
+    }
+
+    private func rebuild(from snap: UsageSnapshot, store: HistoryStore? = nil, now: Date) {
+        let store = store ?? history(for: activeAccountID)
         buckets = snap.limits.map { l in
             let id = l.scopeDisplayName.map { "\(l.kind)|\($0)" } ?? l.kind
             let proj = PaceMath.project(percent: l.percent, kind: l.kind, resetsAt: l.resetsAt, now: now)
@@ -581,13 +655,20 @@ final class UsageModel {
         }
     }
 
+    #if APPSTORE
+    /// This build has no primary account; the user's own sign-in is the only kind.
+    static let primaryUnavailableMessage = "Not signed in. Sign in with Claude in Settings."
+    #else
+    static let primaryUnavailableMessage = "Claude Code sign-in not found in Keychain."
+    #endif
+
     /// `usesClaudeCode` is true for the primary account, whose token comes from
     /// Claude Code's Keychain item; added accounts hold their own sign-in, so
     /// "open Claude Code" would not fix them.
     static func describe(_ error: Error, usesClaudeCode: Bool = true) -> String {
         if let e = error as? AccountStore.TokenError {
             switch e {
-            case .primaryUnavailable: return "Claude Code sign-in not found in Keychain."
+            case .primaryUnavailable: return primaryUnavailableMessage
             case .noToken, .signInExpired: return "Sign-in expired. Sign in again to resume updates."
             case .keychainUnreadable: return "Keychain could not be read. Unlock it or allow access, then click Retry."
             case .renewalUnavailable(429): return "Anthropic is rate limiting sign-in renewal. Retrying automatically."
@@ -595,18 +676,22 @@ final class UsageModel {
             case .renewalOffline: return "No network."
             }
         }
+        #if !APPSTORE
         if let e = error as? CredentialStore.Error {
             switch e {
-            case .notFound: return "Claude Code sign-in not found in Keychain."
+            case .notFound: return primaryUnavailableMessage
             case .accessDenied: return "Keychain access denied. Click Retry and choose Always Allow."
             case .malformed: return "Claude Code credential could not be read."
             }
         }
+        #endif
         if let e = error as? UsageClient.Error {
             switch e {
             case .unauthorized:
-                return usesClaudeCode ? "Sign-in expired. Open Claude Code to refresh it."
-                                      : "Sign-in expired — sign in again to resume updates."
+                #if !APPSTORE
+                if usesClaudeCode { return "Sign-in expired. Open Claude Code to refresh it." }
+                #endif
+                return "Sign-in expired — sign in again to resume updates."
             case .http(let code): return "Anthropic returned HTTP \(code)."
             case .transport: return "No network."
             }
@@ -619,15 +704,23 @@ final class UsageModel {
 final class HistoryStore {
     struct Sample: Codable { let t: Date; let id: String; let p: Double }
     private var samples: [Sample] = []
-    private let url: URL
+    /// Nil for the demo's history, which is never written.
+    private let url: URL?
     private let keep: TimeInterval = 7 * 24 * 3600
 
     init(directory: URL? = nil, filename: String = "history.json") {
         let dir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Claude Usage Trend Tracker", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        url = dir.appendingPathComponent(filename)
+        let url = dir.appendingPathComponent(filename)
+        self.url = url
         if let d = try? Data(contentsOf: url), let s = try? JSONDecoder.usage.decode([Sample].self, from: d) { samples = s }
+    }
+
+    /// In memory only.
+    init(samples: [Sample]) {
+        self.samples = samples
+        url = nil
     }
 
     func append(snapshot: UsageSnapshot) {
@@ -637,7 +730,7 @@ final class HistoryStore {
             let id = l.scopeDisplayName.map { "\(l.kind)|\($0)" } ?? l.kind
             samples.append(Sample(t: snapshot.fetchedAt, id: id, p: l.percent))
         }
-        if let d = try? JSONEncoder.usage.encode(samples) { try? d.write(to: url, options: .atomic) }
+        if let url, let d = try? JSONEncoder.usage.encode(samples) { try? d.write(to: url, options: .atomic) }
     }
 
     func samples(for id: String) -> [(Date, Double)] {

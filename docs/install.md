@@ -23,6 +23,13 @@ it to `/Applications/Claude Usage Trend Tracker.app`, and launches it.
 3. The menu bar item shows the weekly percent and a trend arrow within a few
    seconds. Click it for all buckets, the pace verdict, and settings.
 
+**Launch at login** is off until you turn it on in the popover. An install that
+already has it on keeps it on.
+
+With no Claude Code sign-in on the Mac, use **Sign in with Claude** in Settings.
+Claude's page opens in a sign-in window; copy the code it shows and paste it into
+the app. **Try the demo** shows the app with sample data and needs no account.
+
 ## What it shows
 
 | Row | Source |

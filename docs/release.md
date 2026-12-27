@@ -63,3 +63,26 @@ That path exports through `ExportOptions-developer-id.plist`, submits to
 `notarytool --wait`, staples the ticket, and writes the DMG. Set
 `NOTARY_PROFILE` if the keychain profile is named something other than
 `claude-usage-trend-tracker-notary`.
+
+## App Review notes (Mac App Store)
+
+`Release-AppStore` is sandboxed and compiled with `APPSTORE`. It has no terminal
+button, no text about opening Claude Code, and never reads Claude Code's Keychain
+item. Paste this into the review notes:
+
+```
+No account is needed to review the app. Click the menu bar icon, then "Try the
+demo". The popover, menu bar item and Settings then show sample data, labeled as
+such, with no network requests. "Exit demo" leaves it. The demo can also be started from
+Settings (gear icon in the popover).
+
+Sign in with Claude uses ASWebAuthenticationSession. Claude's sign-in page shows a
+code, which the user copies and pastes into the app.
+
+Launch at login is off by default. It is registered only when the user turns on
+"Launch at login" in the popover. A Mac that already ran an earlier build may keep that
+build's setting; the toggle turns it off.
+
+The app does not download or install anything, and has no control that opens
+another app. Its one outside link, "More apps", goes to our website.
+```

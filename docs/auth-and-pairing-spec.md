@@ -1,7 +1,7 @@
 # Auth & Pairing Spec — Claude Usage Trend Tracker
 
-How the iOS and Android apps obtain a Claude access token without the user
-hand-copying it out of the macOS Keychain. Two paths, offered side by side:
+How the apps obtain a Claude access token without the user hand-copying it out
+of the macOS Keychain. Two paths, offered side by side:
 
 1. **Sign in with Claude (OAuth)** — primary.
 2. **Pair with your Mac (QR)** — fallback, fully in our control.
@@ -57,6 +57,18 @@ secret exists (public client + PKCE).
    `client_id`, `refresh_token`). NOTE: the app holds its OWN token set
    (separate from any Claude Code install), so refreshing here is safe — it
    does not stomp a desktop Claude Code session.
+
+### Flow (macOS)
+The client rejects custom redirects, so macOS uses only the manual variant (b)
+with `redirect_uri` = `https://console.anthropic.com/oauth/code/callback`.
+- The authorize page opens in an `ASWebAuthenticationSession`, never through
+  `NSWorkspace`. The session only presents the page; its callback scheme never
+  fires.
+- The user copies `CODE#STATE` from that window and pastes it into the app.
+- Closing the window keeps the sign-in pending, since the code may already be
+  copied. Cancel in the app, and a successful sign-in, close the window.
+- One sign-in is shared by the popover and Settings and outlives both, because
+  the popover closes when the sign-in window takes focus.
 
 ### Unverifiable-until-live note
 Whether `CLIENT_ID` permits `claudetracker://oauth-callback` can only be

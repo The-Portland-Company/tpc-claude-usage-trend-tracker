@@ -7,7 +7,7 @@ import XCTest
 private final class FakeLaunchd {
     struct Failure: Error {}
 
-    var preconditions = LaunchdHandover.Preconditions(autoRegistered: true, status: .enabled)
+    var preconditions = LaunchdHandover.Preconditions(status: .enabled)
     var status = SMAppService.Status.enabled { didSet { preconditions.status = status } }
     var log: [String] = []
     var slept: TimeInterval = 0
@@ -79,8 +79,22 @@ final class LaunchdHandoverTests: XCTestCase {
         XCTAssertEqual(launchd.preconditions.savedChoice, true)
     }
 
-    func testFirstLaunchRegistersWithoutUnregistering() async {
-        launchd.preconditions.autoRegistered = false
+    func testFreshInstallNeverRegistersOrExits() async {
+        for status in [SMAppService.Status.notRegistered, .notFound] {
+            launchd.status = status
+            XCTAssertFalse(launchd.preconditions.wantsLaunchAtLogin)
+            var outcomes: [LaunchdHandover.Outcome] = []
+            launchd.handover.start { outcomes.append($0) }
+            XCTAssertEqual(outcomes, [.notNeeded])
+            XCTAssertFalse(outcomes.contains { $0.shouldExit })
+            XCTAssertNil(LaunchdHandover.current)
+        }
+        XCTAssertEqual(launchd.log, [])
+        XCTAssertNil(launchd.preconditions.savedChoice, "nothing was chosen")
+    }
+
+    func testChosenButUnregisteredAgentRegistersWithoutUnregistering() async {
+        launchd.preconditions.savedChoice = true
         launchd.status = .notRegistered
         launchd.spawnsOnRegistration = 1
         let outcome = await launchd.handover.run()
@@ -180,7 +194,6 @@ final class LaunchdHandoverTests: XCTestCase {
 
     func testTestHostTouchesNothing() async {
         launchd.preconditions.isTestHost = true
-        launchd.preconditions.autoRegistered = false
         let outcome = await launchd.handover.run()
         XCTAssertEqual(outcome, .notNeeded)
         XCTAssertFalse(outcome.shouldExit)
@@ -309,14 +322,23 @@ final class LaunchdHandoverTests: XCTestCase {
     }
 
     func testNoSavedChoiceKeepsTheCurrentSetting() {
-        func wants(_ autoRegistered: Bool, _ status: SMAppService.Status) -> Bool {
-            LaunchdHandover.Preconditions(autoRegistered: autoRegistered, status: status).shouldHandOver
+        func wants(_ status: SMAppService.Status) -> Bool {
+            LaunchdHandover.Preconditions(status: status).shouldHandOver
         }
-        XCTAssertTrue(wants(true, .enabled))
-        XCTAssertFalse(wants(true, .notRegistered), "turned off in an older build")
-        XCTAssertFalse(wants(true, .requiresApproval))
-        XCTAssertTrue(wants(false, .notRegistered), "fresh install")
-        XCTAssertTrue(wants(false, .notFound), "fresh install")
+        XCTAssertTrue(wants(.enabled), "on in an older build")
+        XCTAssertFalse(wants(.notRegistered), "fresh install, or turned off in an older build")
+        XCTAssertFalse(wants(.notFound), "fresh install")
+        XCTAssertFalse(wants(.requiresApproval))
+    }
+
+    func testSavedChoiceWinsOverTheAgentsStatus() {
+        for status in [SMAppService.Status.enabled, .notRegistered, .notFound] {
+            for choice in [true, false] {
+                let now = LaunchdHandover.Preconditions(savedChoice: choice, status: status)
+                XCTAssertEqual(now.wantsLaunchAtLogin, choice, "\(status)")
+                XCTAssertEqual(now.shouldHandOver, choice, "\(status)")
+            }
+        }
     }
 
     func testTurnedOffInSystemSettingsTouchesNothing() async {

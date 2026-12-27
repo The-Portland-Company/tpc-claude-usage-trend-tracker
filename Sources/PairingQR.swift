@@ -46,7 +46,7 @@ enum PairingQR {
 
     private static func describe(_ e: AccountStore.TokenError) -> String {
         switch e {
-        case .primaryUnavailable: return "Claude Code sign-in not found in Keychain."
+        case .primaryUnavailable: return UsageModel.primaryUnavailableMessage
         case .noToken: return "No stored sign-in for this account."
         case .keychainUnreadable: return "Keychain could not be read. Unlock it or allow access, then try again."
         case .signInExpired: return "Sign-in expired — update it in Settings."

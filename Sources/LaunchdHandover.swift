@@ -26,20 +26,17 @@ final class LaunchdHandover {
     struct Preconditions {
         var isTestHost = false
         var isLaunchdCopy = false
-        /// The agent has been registered automatically once before. Only tells us
-        /// something on installs older than `savedChoice`.
-        var autoRegistered = false
         /// Whether the user wants launch at login, once that has been recorded.
         var savedChoice: Bool?
         var status: SMAppService.Status
 
-        /// With nothing recorded, on for a fresh install; after that, whatever the agent
-        /// is now, since an unregistered one was turned off by the user.
-        var wantsLaunchAtLogin: Bool { savedChoice ?? (!autoRegistered || status == .enabled) }
+        /// With nothing recorded, whatever the agent is now: off on a fresh install, since
+        /// only the user may turn it on, and on for an older install that has it enabled.
+        var wantsLaunchAtLogin: Bool { savedChoice ?? (status == .enabled) }
 
         /// Reached only when no other copy holds the single-instance lock, so launchd is
-        /// *not* running the app and something has to put that right, unless the user
-        /// turned launch at login off here or in System Settings (`.requiresApproval`).
+        /// *not* running the app. When the user has launch at login on, something has to
+        /// put that right, unless they turned it off in System Settings (`.requiresApproval`).
         var shouldHandOver: Bool {
             !isTestHost && !isLaunchdCopy && wantsLaunchAtLogin && status != .requiresApproval
         }

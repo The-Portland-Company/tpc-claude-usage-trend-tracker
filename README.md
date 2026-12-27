@@ -7,4 +7,6 @@ A macOS menu bar app that shows your Claude Code plan usage, projects whether yo
 - Privacy policy: `docs/privacy.md`
 - Support: open an issue in this repository.
 
+No Claude account at hand? Choose **Try the demo** in the popover to see the app with sample data.
+
 Build and install with `scripts/build-local.sh`.

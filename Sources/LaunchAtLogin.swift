@@ -3,6 +3,7 @@ import ServiceManagement
 
 /// Start-at-login, backed by a launch agent bundled at
 /// `Contents/Library/LaunchAgents/com.theportlandcompany.ClaudeMeter.Relauncher.plist`.
+/// Off until the user turns it on; the app never registers it on its own.
 ///
 /// This used to register `SMAppService.mainApp`. A login item only ever starts the
 /// app at login, so when macOS killed us mid-session to reclaim our container cache
@@ -62,8 +63,6 @@ enum LaunchAtLogin {
         }
     }
 
-    /// Written by builds up to 27; `choiceKey` replaces it.
-    private static let autoRegisteredKey = "relauncherAutoRegistered"
     private static let choiceKey = "launchAtLoginChoice"
 
     /// True when *this* process is the copy launchd started from the bundled agent.
@@ -104,7 +103,6 @@ enum LaunchAtLogin {
             preconditions: {
                 .init(isTestHost: ResidentAgent.isTestHost,
                       isLaunchdCopy: isLaunchdCopy,
-                      autoRegistered: UserDefaults.standard.bool(forKey: autoRegisteredKey),
                       savedChoice: savedChoice,
                       status: service.status)
             },

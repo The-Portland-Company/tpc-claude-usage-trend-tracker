@@ -48,6 +48,7 @@ final class AccountStore {
     private let defaults: UserDefaults
     private let session: URLSession
     private let tokens: TokenStorage
+    private let includesPrimary: Bool
     private let gate = RenewalGate()
     /// Guards `unsaved` and `signIns`, and keeps "is this still the stored token?" and the write
     /// that depends on it together.
@@ -62,10 +63,12 @@ final class AccountStore {
     static let oauthClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
     static let refreshEndpoint = URL(string: "https://console.anthropic.com/v1/oauth/token")!
 
-    init(defaults: UserDefaults = .standard, session: URLSession = .shared, tokens: TokenStorage = .keychain) {
+    init(defaults: UserDefaults = .standard, session: URLSession = .shared, tokens: TokenStorage = .keychain,
+         includesPrimary: Bool = AccountStore.includesPrimary) {
         self.defaults = defaults
         self.session = session
         self.tokens = tokens
+        self.includesPrimary = includesPrimary
     }
 
     /// The App Store / TestFlight build is sandboxed and cannot read Claude
@@ -84,7 +87,7 @@ final class AccountStore {
 
     /// Every account, primary first when this build has one.
     func accounts() -> [Account] {
-        var result: [Account] = Self.includesPrimary ? [Account.primary] : []
+        var result: [Account] = includesPrimary ? [Account.primary] : []
         result.append(contentsOf: addedAccounts())
         return result
     }
