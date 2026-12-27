@@ -86,3 +86,10 @@ build's setting; the toggle turns it off.
 The app does not download or install anything, and has no control that opens
 another app. Its one outside link, "More apps", goes to our website.
 ```
+
+The app is not sold in mainland China: since November 2026 Apple blocks submission there
+until the AI-content and security declarations are answered on the App Compliance page,
+which has no API. Turn China back on only after answering both.
+
+Keep the store description, screenshots and review notes in step with the app. Before build
+29 they still told reviewers to install Claude Code.
